@@ -969,9 +969,15 @@ struct strata_context_impl {
         // cumulative server metrics
         metrics.add_prompt(slot.stats.n_prompt_processed, (uint64_t) std::max<double>(0, slot.stats.t_prompt_ms() * 1000));
         metrics.add_prompt_cached(slot.stats.n_prompt_cached);
-        metrics.predict.add(slot.stats.n_gen, slot.stats.n_gen_steps(), (uint64_t) slot.stats.t_gen_us());
+        // as llama-server's metrics_on_prediction: the cumulative counter and the bucket the tokens/s gauge reads
+        metrics.predict       .add(slot.stats.n_gen, slot.stats.n_gen_steps(), (uint64_t) slot.stats.t_gen_us());
+        metrics.predict_bucket.add(slot.stats.n_gen, slot.stats.n_gen_steps(), (uint64_t) slot.stats.t_gen_us());
         metrics.n_draft_tokens   += slot.stats.n_draft_tokens;
         metrics.n_draft_accepted += slot.stats.n_draft_accepted;
+        metrics.n_tokens_max = std::max(metrics.n_tokens_max,
+            slot.stats.n_prompt_cached + slot.stats.n_prompt_processed + slot.stats.n_gen);
+        // n_decode, n_busy_slots, n_draft_verif_steps and the per-position acceptance stay 0: the engine runs the
+        // decode steps and the speculation itself, and reports only drafts offered and accepted
 
         queue_results.send(std::move(res));
     }
@@ -1584,7 +1590,9 @@ void strata_context::init_routes(server_http_context & http) {
         return res;
     };
 
-    // llama-server's /metrics (Prometheus text, `llamacpp:` names), behind the same --metrics flag. The counters come
+    // llama-server's /metrics (Prometheus text, `llamacpp:` names), behind the same --metrics flag and the same API key
+    // check as every other route. n_decode_total, n_busy_slots_per_decode, spec_decode_num_drafts_total and the
+    // per-position acceptance read 0 (see where the slot's stats are added). The counters come
     // from the slot loop (handle_line), which answers SERVER_TASK_TYPE_METRICS between engine reads, so a scrape is
     // answered during a generation too.
     auto get_metrics = [I](const server_http_req & req) {

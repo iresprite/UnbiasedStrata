@@ -91,6 +91,12 @@ mb=$(curl -s --max-time 2 "$SLOW_URL/metrics")
 check $(echo "$mb" | grep -q '^llamacpp:requests_processing 1$' && echo 0 || echo 1) "/metrics answers during a generation: $(echo "$mb" | grep '^llamacpp:requests_processing')"
 wait "$busy_client" || true
 sleep 0.5
+# after a completed reply the generation gauge and the longest sequence are filled (the fake engine's 10 ms per token)
+curl -s --max-time 10 "$SLOW_URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","messages":[{"role":"user","content":"x"}],"max_tokens":4}' > /dev/null
+mg=$(curl -s "$SLOW_URL/metrics")
+tps=$(echo "$mg" | sed -n 's/^llamacpp:predicted_tokens_seconds //p')
+check $(python3 -c "import sys; sys.exit(0 if float('${tps:-0}') > 0 else 1)" && echo 0 || echo 1) "/metrics generation tokens/s above 0: ${tps:-missing}"
+check $(echo "$mg" | grep -q '^llamacpp:n_tokens_max [1-9]' && echo 0 || echo 1) "/metrics n_tokens_max above 0: $(echo "$mg" | grep '^llamacpp:n_tokens_max')"
 
 # a prompt that exceeds the context is refused with 400, not 500
 big=$(python3 -c 'print("word " * 5000)')
