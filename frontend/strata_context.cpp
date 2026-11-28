@@ -278,6 +278,10 @@ struct strata_context_impl {
                 res->n_processing_slots = slot.active() ? 1 : 0;
                 res->n_tasks_deferred   = (int) queue_tasks.queue_tasks_deferred_size();
                 res->metrics            = metrics;
+                // the gauges are averaged over the window between two scrapes, as in llama-server
+                if (task.metrics_reset_bucket) {
+                    metrics.reset_bucket();
+                }
                 queue_results.send(std::move(res));
                 return true;
             }
@@ -1580,6 +1584,39 @@ void strata_context::init_routes(server_http_context & http) {
         return res;
     };
 
+    // llama-server's /metrics (Prometheus text, `llamacpp:` names), behind the same --metrics flag. The counters come
+    // from the slot loop (handle_line), which answers SERVER_TASK_TYPE_METRICS between engine reads, so a scrape is
+    // answered during a generation too.
+    auto get_metrics = [I](const server_http_req & req) {
+        auto res = I->create_response();
+        if (!I->params.endpoint_metrics) {
+            res->error(format_error_response("This server does not support metrics endpoint. Start it with `--metrics`",
+                                             ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+        {
+            server_task task(SERVER_TASK_TYPE_METRICS);
+            task.id = res->rd.get_new_id();
+            task.metrics_reset_bucket = true;
+            res->rd.post_task(std::move(task), true); // high priority: ahead of deferred completions
+        }
+        auto result = res->rd.next([I, &req] { return I->stopping.load() || req.should_stop(); });
+        if (!result) {
+            return res; // connection closed or shutting down
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        auto * metrics = dynamic_cast<server_task_result_metrics *>(result.get());
+        GGML_ASSERT(metrics != nullptr);
+        res->headers["Process-Start-Time-Unix"] = std::to_string(metrics->metrics.t_start);
+        res->content_type = "text/plain; version=0.0.4";
+        res->status       = 200;
+        res->data         = metrics->to_metrics();
+        return res;
+    };
+
     auto get_props = [I](const server_http_req &) {
         auto res = I->create_response();
         json caps = json::object();
@@ -1722,6 +1759,7 @@ void strata_context::init_routes(server_http_context & http) {
     http.get ("/health",              ex_wrapper(get_health));
     http.get ("/v1/health",           ex_wrapper(get_health));
     http.get ("/props",               ex_wrapper(get_props));
+    http.get ("/metrics",             ex_wrapper(get_metrics));
     http.get ("/models",              ex_wrapper(get_models));
     http.get ("/v1/models",           ex_wrapper(get_models));
     http.post("/completion",          ex_wrapper(post_completions));
