@@ -21,7 +21,7 @@ j() { python3 -c 'import json,sys; d=json.load(sys.stdin); r=eval(sys.argv[1]); 
 export FAKE_TOKENS="${FAKE_TOKENS:-9707,11,1879,0}"   # "Hello, world!" in the Qwen vocabulary
 export FAKE_DELAY_MS=${FAKE_DELAY_MS:-0}
 
-"$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$PORT" --alias fake -- --max-context 4096 > "$LOG" 2>&1 &
+"$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$PORT" --alias fake --metrics -- --max-context 4096 > "$LOG" 2>&1 &
 PID=$!
 trap 'kill $PID 2>/dev/null; wait $PID 2>/dev/null' EXIT
 
@@ -56,11 +56,17 @@ check $([ "$finish" = stop ] && echo 0 || echo 1) "stream finish_reason stop"
 last=$(echo "$s" | grep '^data: {' | tail -1 | sed 's/^data: //')
 check $([ "$(echo "$last" | j 'd["usage"]["completion_tokens"]')" = 4 ] && [ "$(echo "$last" | j 'len(d["choices"])')" = 0 ] && echo 0 || echo 1) "stream last chunk: usage.completion_tokens 4, empty choices"
 
+# /metrics: llama-server's Prometheus text, after the two 4-token replies above
+m=$(curl -s -D - "$URL/metrics")
+check $(echo "$m" | grep -qi '^content-type: text/plain; version=0.0.4' && echo 0 || echo 1) "/metrics is Prometheus text"
+check $(echo "$m" | grep -q '^llamacpp:tokens_predicted_total 8$' && echo 0 || echo 1) "/metrics counts 8 predicted tokens: $(echo "$m" | grep '^llamacpp:tokens_predicted_total')"
+check $(echo "$m" | grep -q '^llamacpp:requests_processing 0$' && echo 0 || echo 1) "/metrics: no request processing when idle"
+
 # a client that disconnects mid-stream: the engine is told to stop and the next request is clean. The fake engine
 # reads its env once at start, so this needs a second server whose engine streams a long reply slowly (token 9707,
 # "Hello": a raw byte token would not survive the chat parser on the follow-up request).
 SLOW_PORT=$((PORT + 1)); SLOW_URL=http://127.0.0.1:$SLOW_PORT; SLOW_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-slow-XXXXXX")
-FAKE_N_TOKENS=100000 FAKE_TOKEN_ID=9707 FAKE_DELAY_MS=10 "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$SLOW_PORT" --alias fake -- --max-context 4096 > "$SLOW_LOG" 2>&1 &
+FAKE_N_TOKENS=100000 FAKE_TOKEN_ID=9707 FAKE_DELAY_MS=10 "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$SLOW_PORT" --alias fake --metrics -- --max-context 4096 > "$SLOW_LOG" 2>&1 &
 SLOW_PID=$!
 trap 'kill $PID $SLOW_PID 2>/dev/null; wait $PID $SLOW_PID 2>/dev/null; rm -f "$LOG" "$SLOW_LOG" "$BIG"' EXIT
 for i in $(seq 1 100); do
@@ -73,6 +79,24 @@ sleep 0.5
 r2=$(curl -s --max-time 10 "$SLOW_URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","messages":[{"role":"user","content":"again"}],"max_tokens":8}')
 check $([ "$(echo "$r2" | j 'd["usage"]["completion_tokens"]')" = 8 ] && [ "$(echo "$r2" | j 'd["choices"][0]["finish_reason"]')" = length ] && echo 0 || echo 1) "request after a disconnected stream: $(echo "$r2" | j '{"finish": d["choices"][0]["finish_reason"], "usage": d["usage"]["completion_tokens"]}')"
 check $(grep -q "cancelled by the client" "$SLOW_LOG" && echo 0 || echo 1) "server logged the cancel"
+
+# /metrics answers while a generation runs (the slot loop serves it between engine reads)
+curl -s -N --max-time 3 "$SLOW_URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","stream":true,"messages":[{"role":"user","content":"x"}],"max_tokens":4000}' > /dev/null 2>&1 &
+busy_client=$!
+for i in $(seq 1 50); do
+    if curl -s "$SLOW_URL/health" | grep -q '"busy":true'; then break; fi
+    sleep 0.1
+done
+mb=$(curl -s --max-time 2 "$SLOW_URL/metrics")
+check $(echo "$mb" | grep -q '^llamacpp:requests_processing 1$' && echo 0 || echo 1) "/metrics answers during a generation: $(echo "$mb" | grep '^llamacpp:requests_processing')"
+wait "$busy_client" || true
+sleep 0.5
+# after a completed reply the generation gauge and the longest sequence are filled (the fake engine's 10 ms per token)
+curl -s --max-time 10 "$SLOW_URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","messages":[{"role":"user","content":"x"}],"max_tokens":4}' > /dev/null
+mg=$(curl -s "$SLOW_URL/metrics")
+tps=$(echo "$mg" | sed -n 's/^llamacpp:predicted_tokens_seconds //p')
+check $(python3 -c "import sys; sys.exit(0 if float('${tps:-0}') > 0 else 1)" && echo 0 || echo 1) "/metrics generation tokens/s above 0: ${tps:-missing}"
+check $(echo "$mg" | grep -q '^llamacpp:n_tokens_max [1-9]' && echo 0 || echo 1) "/metrics n_tokens_max above 0: $(echo "$mg" | grep '^llamacpp:n_tokens_max')"
 
 # a prompt that exceeds the context is refused with 400, not 500
 big=$(python3 -c 'print("word " * 5000)')
@@ -106,6 +130,8 @@ for i in $(seq 1 100); do
     if ! kill -0 $TPL_PID 2>/dev/null; then echo "FAIL template server exited early"; cat "$TPL_LOG"; exit 1; fi
     sleep 0.2
 done
+# without --metrics, /metrics is refused as llama-server refuses it (501, not supported)
+check $([ "$(curl -s -o /dev/null -w '%{http_code}' "$TPL_URL/metrics")" = 501 ] && echo 0 || echo 1) "/metrics without --metrics: 501"
 lit=$(python3 - "$TPL_URL" <<'PY'
 import json, sys, urllib.request
 url = sys.argv[1]
